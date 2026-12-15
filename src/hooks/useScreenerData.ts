@@ -18,8 +18,7 @@ const HIST_PERSIST_MAX_AGE = 2 * 3600_000;
 const HIST_PERSIST_TOP = 350;
 const HIST_PERSIST_POINTS = 90;
 const HIST_MIN_STEP = 8_000;
-const COMMIT_THROTTLE_MS = 300;
-const HIST_THROTTLE_MS = 800;
+const COMMIT_THROTTLE_MS = 500;
 
 const initialStatus = (): SourceStatus[] =>
   SOURCES.map((s) => ({
@@ -177,9 +176,14 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
   const derivedCache = useRef(new Map<string, { raw: Ticker; tfm: Partial<Record<TF, TfMetric>> | undefined; out: Ticker }>());
   const firstTs = useRef<number | null>(null);
   const lastPersistRef = useRef(0);
+  const lastHistAtRef = useRef(0);
+  const usingDemoRef = useRef(false);
+  const manualLoadingRef = useRef(false);
+  const statusMapRef = useRef(new Map<string, SourceStatus>(initialStatus().map((s) => [s.key, s])));
+  const pendingStatusDirtyRef = useRef(false);
+  const pendingRawDirtyRef = useRef(false);
   const runnersRef = useRef(new Map<string, RunnerState>());
   const commitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const histTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const modeRef = useRef(mode);
   const intervalRef = useRef(intervalSec);
   const unmountedRef = useRef(false);
@@ -189,78 +193,91 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
   modeRef.current = mode;
   intervalRef.current = Math.max(3, intervalSec);
 
-  const patchStatus = useCallback((key: string, patch: Partial<SourceStatus>) => {
-    setSources((prev) => prev.map((s) => (s.key === key ? { ...s, ...patch } : s)));
+  const flushCommit = useCallback(() => {
+    commitTimerRef.current = null;
+    if (unmountedRef.current) return;
+    if (pendingStatusDirtyRef.current) {
+      pendingStatusDirtyRef.current = false;
+      setSources(Array.from(statusMapRef.current.values()));
+    }
+    if (pendingRawDirtyRef.current) {
+      pendingRawDirtyRef.current = false;
+      const now = Date.now();
+      const snap = { ...rawRef.current };
+      if (modeRef.current !== 'demo' && now - lastHistAtRef.current >= HIST_MIN_STEP) {
+        lastHistAtRef.current = now;
+        const all = Object.values(snap).flat();
+        if (all.length > 0) {
+          if (firstTs.current == null) firstTs.current = now;
+          const targets = selectHistoryTargets(all);
+          const map = hist.current;
+          const alive = new Set<string>();
+          const tfm = new Map<string, Partial<Record<TF, TfMetric>>>();
+          for (const t of targets) {
+            if (t.demo) continue;
+            alive.add(t.id);
+            let h = map.get(t.id);
+            if (!h) {
+              h = { t: [], p: [], v: [] };
+              map.set(t.id, h);
+            }
+            const n = h.t.length;
+            if (n === 0 || now - h.t[n - 1] >= HIST_MIN_STEP) {
+              h.t.push(now);
+              h.p.push(t.price);
+              h.v.push(t.vol24);
+            }
+            if (h.t[0] < now - HIST_MAX_AGE) {
+              let k = 0;
+              while (k < h.t.length && h.t[k] < now - HIST_MAX_AGE) k++;
+              h.t.splice(0, k);
+              h.p.splice(0, k);
+              h.v.splice(0, k);
+            }
+            tfm.set(t.id, computeTfmFromHist(t, h, now));
+          }
+          for (const id of map.keys()) {
+            const h = map.get(id)!;
+            if (!alive.has(id) && h.t.length > 0 && now - h.t[h.t.length - 1] > 30 * 60_000) {
+              map.delete(id);
+            }
+          }
+          tfmMap.current = tfm;
+          if (now - lastPersistRef.current >= 30_000) {
+            lastPersistRef.current = now;
+            persistHistory(map, targets.map((x) => x.id));
+          }
+        }
+      }
+      setRaw(snap);
+      setLastUpdate(now);
+    }
   }, []);
 
-  const pushHistory = useCallback((all: Ticker[]) => {
-    if (all.length === 0) return;
-    const now = Date.now();
-    if (firstTs.current == null) firstTs.current = now;
-    const targets = selectHistoryTargets(all);
-    const map = hist.current;
-    const alive = new Set<string>();
-    const tfm = new Map<string, Partial<Record<TF, TfMetric>>>();
+  const scheduleFlush = useCallback(
+    (delayMs = COMMIT_THROTTLE_MS) => {
+      if (commitTimerRef.current) return;
+      commitTimerRef.current = setTimeout(flushCommit, delayMs);
+    },
+    [flushCommit],
+  );
 
-    for (const t of targets) {
-      if (t.demo) continue;
-      alive.add(t.id);
-      let h = map.get(t.id);
-      if (!h) {
-        h = { t: [], p: [], v: [] };
-        map.set(t.id, h);
-      }
-      const n = h.t.length;
-      if (n === 0 || now - h.t[n - 1] >= HIST_MIN_STEP) {
-        h.t.push(now);
-        h.p.push(t.price);
-        h.v.push(t.vol24);
-      }
-      if (h.t[0] < now - HIST_MAX_AGE) {
-        let k = 0;
-        while (k < h.t.length && h.t[k] < now - HIST_MAX_AGE) k++;
-        h.t.splice(0, k);
-        h.p.splice(0, k);
-        h.v.splice(0, k);
-      }
-      tfm.set(t.id, computeTfmFromHist(t, h, now));
-    }
-
-    for (const id of map.keys()) {
-      const h = map.get(id)!;
-      if (!alive.has(id) && h.t.length > 0 && now - h.t[h.t.length - 1] > 30 * 60_000) {
-        map.delete(id);
-      }
-    }
-    tfmMap.current = tfm;
-    setTfVer((v) => v + 1);
-
-    if (now - lastPersistRef.current >= 30_000) {
-      lastPersistRef.current = now;
-      persistHistory(
-        map,
-        targets.map((x) => x.id),
-      );
-    }
-  }, []);
+  const patchStatus = useCallback(
+    (key: string, patch: Partial<SourceStatus>) => {
+      const cur = statusMapRef.current.get(key);
+      if (!cur) return;
+      const next = { ...cur, ...patch };
+      statusMapRef.current.set(key, next);
+      pendingStatusDirtyRef.current = true;
+      scheduleFlush();
+    },
+    [scheduleFlush],
+  );
 
   const scheduleCommit = useCallback(() => {
-    if (commitTimerRef.current) return;
-    commitTimerRef.current = setTimeout(() => {
-      commitTimerRef.current = null;
-      if (unmountedRef.current) return;
-      const snap = { ...rawRef.current };
-      setRaw(snap);
-      setLastUpdate(Date.now());
-      if (!histTimerRef.current) {
-        histTimerRef.current = setTimeout(() => {
-          histTimerRef.current = null;
-          if (unmountedRef.current || modeRef.current === 'demo') return;
-          pushHistory(Object.values(rawRef.current).flat());
-        }, HIST_THROTTLE_MS);
-      }
-    }, COMMIT_THROTTLE_MS);
-  }, [pushHistory]);
+    pendingRawDirtyRef.current = true;
+    scheduleFlush();
+  }, [scheduleFlush]);
 
   const hintBases = useCallback((market: Market): string[] => {
     const seen = new Map<string, number>();
@@ -293,10 +310,9 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
       clearTimeout(commitTimerRef.current);
       commitTimerRef.current = null;
     }
-    if (histTimerRef.current) {
-      clearTimeout(histTimerRef.current);
-      histTimerRef.current = null;
-    }
+    pendingStatusDirtyRef.current = false;
+    pendingRawDirtyRef.current = false;
+    manualLoadingRef.current = false;
     inFlightCountRef.current = 0;
     setLoading(false);
   }, []);
@@ -306,23 +322,24 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
     const res: Record<string, Ticker[]> = {};
     for (const t of list) (res[`${t.ex}:${t.market}`] ??= []).push(t);
     rawRef.current = res;
+    usingDemoRef.current = true;
     setRaw(res);
     setUsingDemo(true);
     const now = Date.now();
-    setSources((prev) =>
-      prev.map((s) => ({
-        ...s,
-        state: 'online',
-        pairs: res[s.key]?.length ?? 0,
-        latency: 0.0,
-        updatedAt: now,
-        lastSuccessAt: now,
-        stale: false,
-        fails: 0,
-        via: 'rest',
-        error: undefined,
-      })),
-    );
+    const nextStatuses = initialStatus().map((s) => ({
+      ...s,
+      state: 'online' as const,
+      pairs: res[s.key]?.length ?? 0,
+      latency: 0.0,
+      updatedAt: now,
+      lastSuccessAt: now,
+      stale: false,
+      fails: 0,
+      via: 'rest' as const,
+      error: undefined,
+    }));
+    statusMapRef.current = new Map(nextStatuses.map((s) => [s.key, s]));
+    setSources(nextStatuses);
     setLastUpdate(now);
     setTfVer((v) => v + 1);
   }, []);
@@ -362,7 +379,12 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
       r.ctrl = ctrl;
       r.inFlight = true;
       inFlightCountRef.current++;
-      setLoading(true);
+      // крутим спиннер в шапке только при ручном обновлении или первичной загрузке
+      const isCold = Object.keys(rawRef.current).length === 0;
+      if (manual || isCold) {
+        manualLoadingRef.current = true;
+        setLoading(true);
+      }
       const prevPairs = rawRef.current[s.key]?.length ?? 0;
       if (prevPairs === 0) patchStatus(s.key, { state: 'loading' });
 
@@ -376,7 +398,10 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
           rawRef.current[s.key] = list;
           r.fails = 0;
           r.lastSuccessAt = now;
-          setUsingDemo(false);
+          if (usingDemoRef.current) {
+            usingDemoRef.current = false;
+            setUsingDemo(false);
+          }
           patchStatus(s.key, {
             state: 'online',
             pairs: list.length,
@@ -413,13 +438,14 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
           });
           scheduleSource(s, nextMs);
 
-          // если в режиме auto вообще нет ни одного живого источника — мягко показываем демо
-          if (m === 'auto' && Object.keys(rawRef.current).length === 0) {
+          // если в режиме auto вообще нет ни одного живого источника — один раз мягко включаем демо
+          if (m === 'auto' && !usingDemoRef.current && Object.keys(rawRef.current).length === 0) {
             const allFailed = SOURCES.every((src) => (runnersRef.current.get(src.key)?.fails ?? 0) > 0);
             if (allFailed) {
               const list = demoTickers();
               const demoRes: Record<string, Ticker[]> = {};
               for (const t of list) (demoRes[`${t.ex}:${t.market}`] ??= []).push(t);
+              usingDemoRef.current = true;
               setRaw(demoRes);
               setUsingDemo(true);
             }
@@ -433,6 +459,7 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
           }
           inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
           if (inFlightCountRef.current === 0 && !unmountedRef.current) {
+            manualLoadingRef.current = false;
             setLoading(false);
           }
         });
@@ -477,7 +504,10 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
           };
         });
         rawRef.current[key] = updated;
-        patchStatus(key, { via: 'ws', stale: false, state: 'online', updatedAt: Date.now() });
+        const st = statusMapRef.current.get(key);
+        if (!st || st.via !== 'ws' || st.state !== 'online' || st.stale) {
+          patchStatus(key, { via: 'ws', stale: false, state: 'online', updatedAt: Date.now() });
+        }
       }
       if (changed) scheduleCommit();
     });
@@ -537,7 +567,11 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
         derivedCache.current.clear();
         firstTs.current = null;
         rawRef.current = {};
-        setSources(initialStatus());
+        usingDemoRef.current = false;
+        setUsingDemo(false);
+        const init = initialStatus();
+        statusMapRef.current = new Map(init.map((s) => [s.key, s]));
+        setSources(init);
         setRaw({});
       }
     }
@@ -666,7 +700,10 @@ export function useScreenerData(mode: DataMode, intervalSec: number) {
     stopAllRunners();
     resetExchangeBreakers();
     resetProxyCheck();
-    setSources(initialStatus());
+    usingDemoRef.current = false;
+    const init = initialStatus();
+    statusMapRef.current = new Map(init.map((s) => [s.key, s]));
+    setSources(init);
     void startAll(true);
   }, [startAll, stopAllRunners]);
 

@@ -91,6 +91,7 @@ export function CandleChart({
 }: Props) {
   const wrap = useRef<HTMLDivElement>(null);
   const cv = useRef<HTMLCanvasElement>(null);
+  const canvasSizeRef = useRef({ w: 0, h: 0, dpr: 0 });
   const [width, setWidth] = useState(400);
   const [hover, setHover] = useState<{ x: number; y: number; zone: 'plot' | 'axis' } | null>(null);
   const [view, setView] = useState<ViewState>(INIT_VIEW);
@@ -257,16 +258,28 @@ export function CandleChart({
     return Math.max(0, Math.min(candles.length - 1, rawIdx));
   }, [candles.length, hover, startSlot, step]);
 
-  // отрисовка графика и всех оверлеев
+  // отрисовка графика и всех оверлеев (без пересоздания GPU-буфера canvas на каждом кадре)
   useEffect(() => {
     const c = cv.current;
     if (!c || candles.length === 0) return;
-    const dpr = window.devicePixelRatio || 1;
-    c.width = width * dpr;
-    c.height = height * dpr;
-    const g = c.getContext('2d')!;
-    g.scale(dpr, dpr);
-    g.clearRect(0, 0, width, height);
+
+    const rafId = requestAnimationFrame(() => {
+      const dpr = window.devicePixelRatio || 1;
+      const targetW = Math.max(1, Math.round(width * dpr));
+      const targetH = Math.max(1, Math.round(height * dpr));
+      const sz = canvasSizeRef.current;
+      if (sz.w !== targetW || sz.h !== targetH || sz.dpr !== dpr) {
+        c.width = targetW;
+        c.height = targetH;
+        sz.w = targetW;
+        sz.h = targetH;
+        sz.dpr = dpr;
+      }
+      const g = c.getContext('2d');
+      if (!g) return;
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.fillStyle = '#0a0a10';
+      g.fillRect(0, 0, width, height);
 
     let rawHi = -Infinity;
     let rawLo = Infinity;
@@ -655,6 +668,9 @@ export function CandleChart({
       g.fillText(tStr, cx, chartH + TIME_H / 2 + 0.5);
       g.textAlign = 'left';
     }
+    });
+
+    return () => cancelAnimationFrame(rafId);
   }, [
     candles,
     width,

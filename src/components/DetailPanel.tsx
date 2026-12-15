@@ -77,6 +77,10 @@ export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlac
   bookWsRef.current = bookWs;
   const [pageHidden, setPageHidden] = useState(() => (typeof document !== 'undefined' ? document.hidden : false));
   const restBookRef = useRef<OrderBook | null>(null);
+  const liveTopBookRef = useRef<OrderBook | null>(null);
+  const loadedCandlesKeyRef = useRef('');
+  const loadedC1mKeyRef = useRef('');
+  const loadedBookKeyRef = useRef('');
   const tRef = useRef(ticker);
   tRef.current = ticker;
   const backfillRef = useRef(onBackfillHistory);
@@ -126,9 +130,16 @@ export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlac
   useEffect(() => {
     let dead = false;
     let activeCtrl: AbortController | null = null;
-    setCandles([]);
-    setErr('');
-    setKlineWs('unsupported');
+    const key = `${id}:${tf}`;
+    // сбрасываем свечи ТОЛЬКО при смене монеты/таймфрейма, а не при переключении вкладки браузера
+    if (loadedCandlesKeyRef.current !== key) {
+      loadedCandlesKeyRef.current = key;
+      setCandles([]);
+      setErr('');
+      setKlineWs('unsupported');
+    }
+    if (pageHidden) return () => {};
+
     const run = async () => {
       if (document.hidden) return;
       activeCtrl?.abort();
@@ -149,32 +160,39 @@ export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlac
     };
     void run();
 
-    const unsubWs = pageHidden
-      ? () => {}
-      : subscribeKlines(
-          tRef.current,
-          tf,
-          (liveCandle) => {
-            if (dead) return;
-            setCandles((prev) => {
-              if (prev.length === 0) return [liveCandle];
-              const last = prev[prev.length - 1];
-              if (liveCandle.t === last.t) {
-                const next = prev.slice();
-                next[next.length - 1] = liveCandle;
-                return next;
-              }
-              if (liveCandle.t > last.t) {
-                const next = [...prev, liveCandle];
-                return next.length > 260 ? next.slice(-260) : next;
-              }
+    const unsubWs = subscribeKlines(
+      tRef.current,
+      tf,
+      (liveCandle) => {
+        if (dead) return;
+        setCandles((prev) => {
+          if (prev.length === 0) return [liveCandle];
+          const last = prev[prev.length - 1];
+          if (liveCandle.t === last.t) {
+            if (
+              last.o === liveCandle.o &&
+              last.h === liveCandle.h &&
+              last.l === liveCandle.l &&
+              last.c === liveCandle.c &&
+              last.q === liveCandle.q
+            ) {
               return prev;
-            });
-          },
-          (st) => {
-            if (!dead) setKlineWs(st);
-          },
-        );
+            }
+            const next = prev.slice();
+            next[next.length - 1] = liveCandle;
+            return next;
+          }
+          if (liveCandle.t > last.t) {
+            const next = [...prev, liveCandle];
+            return next.length > 260 ? next.slice(-260) : next;
+          }
+          return prev;
+        });
+      },
+      (st) => {
+        if (!dead) setKlineWs(st);
+      },
+    );
 
     // если WS открыт — пропускаем лишние REST-запросы; иначе обычный страховочный опрос
     const iv = setInterval(() => {
@@ -192,12 +210,18 @@ export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlac
   // если открыт график 1м — переиспользуем его свечи вместо дублирующего REST-запроса
   useEffect(() => {
     if (tf === '1m') {
+      loadedC1mKeyRef.current = '';
       setC1m([]);
       return;
     }
+    if (loadedC1mKeyRef.current !== id) {
+      loadedC1mKeyRef.current = id;
+      setC1m([]);
+    }
+    if (pageHidden) return () => {};
+
     let dead = false;
     let activeCtrl: AbortController | null = null;
-    setC1m([]);
     const run = async () => {
       if (document.hidden) return;
       activeCtrl?.abort();
@@ -223,20 +247,29 @@ export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlac
 
   useEffect(() => {
     if (!overlays.showWalls) {
+      loadedBookKeyRef.current = '';
       setOrderBook(null);
       restBookRef.current = null;
+      liveTopBookRef.current = null;
       setBookSource('');
       setBookErr('');
       setBookWs('unsupported');
       return;
     }
+    // сбрасываем стакан ТОЛЬКО при смене монеты или включении слоя, а не при переключении вкладки
+    if (loadedBookKeyRef.current !== id) {
+      loadedBookKeyRef.current = id;
+      setOrderBook(null);
+      restBookRef.current = null;
+      liveTopBookRef.current = null;
+      setBookSource('');
+      setBookErr('');
+      setBookWs('unsupported');
+    }
+    if (pageHidden) return () => {};
+
     let dead = false;
     let activeCtrl: AbortController | null = null;
-    setOrderBook(null);
-    restBookRef.current = null;
-    setBookSource('');
-    setBookErr('');
-    setBookWs('unsupported');
 
     const run = async () => {
       if (document.hidden) return;
@@ -247,7 +280,12 @@ export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlac
         const r = await loadOrderBook(tRef.current, ctrl.signal);
         if (dead || ctrl.signal.aborted) return;
         restBookRef.current = r.book;
-        setOrderBook(r.book);
+        // если на Binance уже идёт живой top-20 WS — не затираем верх стакана более старым REST
+        const merged =
+          tRef.current.ex === 'binance' && bookWsRef.current === 'open' && liveTopBookRef.current
+            ? mergeTopLevels(r.book, liveTopBookRef.current)
+            : r.book;
+        setOrderBook(merged);
         setBookSource(r.source);
         setBookFallback(r.fallback);
         setBookErr('');
@@ -258,18 +296,21 @@ export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlac
     };
     void run();
 
-    const unsubWs = pageHidden
-      ? () => {}
-      : subscribeOrderBook(
-          tRef.current,
-          (liveBook, partialTopOnly) => {
-            if (dead) return;
-            setOrderBook(partialTopOnly ? mergeTopLevels(restBookRef.current, liveBook) : liveBook);
-          },
-          (st) => {
-            if (!dead) setBookWs(st);
-          },
-        );
+    const unsubWs = subscribeOrderBook(
+      tRef.current,
+      (liveBook, partialTopOnly) => {
+        if (dead) return;
+        if (partialTopOnly) {
+          liveTopBookRef.current = liveBook;
+          setOrderBook(mergeTopLevels(restBookRef.current, liveBook));
+        } else {
+          setOrderBook(liveBook);
+        }
+      },
+      (st) => {
+        if (!dead) setBookWs(st);
+      },
+    );
 
     // если WS открыт и стакан полный (Bybit/OKX/Hyperliquid), REST-опрос пропускаем;
     // для Binance (@depth20) периодически обновляем глубокий 500-уровневый REST-снимок

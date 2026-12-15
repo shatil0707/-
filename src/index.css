@@ -1,0 +1,125 @@
+@import "tailwindcss";
+
+:root {
+  --bg: #07080d;
+  --panel: #0b0c13;
+  --card: #0f1018;
+  --line: #1a1c28;
+  --line2: #242738;
+  --accent: #5b5bf0;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  color: #e4e4ea;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+.mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #262a3b transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: #232637;
+  border-radius: 8px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+input,
+select,
+button {
+  font: inherit;
+}
+
+select {
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+/* Подсветка новых элементов — CSS-анимация, без перемонтирования DOM */
+@keyframes flashIn {
+  0% {
+    background-color: rgba(91, 91, 240, 0.28);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+.flash-new {
+  animation: flashIn 2.2s ease-out 1;
+}
+
+@keyframes tickUp {
+  0% {
+    color: #34d399;
+  }
+  100% {
+    color: inherit;
+  }
+}
+@keyframes tickDown {
+  0% {
+    color: #fb7185;
+  }
+  100% {
+    color: inherit;
+  }
+}
+.tick-up {
+  animation: tickUp 0.9s ease-out 1;
+}
+.tick-down {
+  animation: tickDown 0.9s ease-out 1;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes pulseDot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+.pulse-dot {
+  animation: pulseDot 1.4s ease-in-out infinite;
+}
+
+.row-fade {
+  transition: opacity 0.4s ease;
+}
+
+/* исключаем дёрганье при смене чисел */
+.stable {
+  contain: layout paint;
+}

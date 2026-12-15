@@ -247,7 +247,6 @@ export default function App() {
               onAddAlert={(kind, cond, value) => addAlert(selected, kind, cond, value)}
               onSelect={select}
               onClose={() => setSelectedId(null)}
-              onBackfillHistory={data.backfillHistory}
             />
           </div>
         )}
@@ -261,7 +260,6 @@ export default function App() {
           onReconnect={data.reconnect}
           onClose={() => setSourcesOpen(false)}
           onlineEx={data.onlineEx}
-          proxyOnline={data.proxyOnline}
         />
       )}
 

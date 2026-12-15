@@ -1,39 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BellPlus, Check, Copy, EyeOff, ExternalLink, Palette, RotateCcw, Star, X, Bell } from 'lucide-react';
+import { BellPlus, Check, Copy, EyeOff, ExternalLink, Star, X, Bell } from 'lucide-react';
 import { cn } from '../utils/cn';
 import { CandleChart } from './CandleChart';
 import { ExDot } from './ui';
-import { useLocalStorage } from '../hooks/useLocalStorage';
 import { CHART_TFS, loadCandles, metricsFromCandles, type Candle, type ChartTF } from '../lib/klines';
-import { loadOrderBook, type OrderBook } from '../lib/orderbook';
-import {
-  mergeTopLevels,
-  subscribeKlines,
-  subscribeOrderBook,
-  type WsStreamStatus,
-} from '../lib/wsStreams';
-import {
-  DEFAULT_OVERLAY_COLORS,
-  DEFAULT_OVERLAYS,
-  computeLevels,
-  computeTrends,
-  detectOrderBookWalls,
-  type ChartOverlayColors,
-  type ChartOverlaySettings,
-} from '../lib/chartAnalysis';
 import { EX_BY_ID, tvSymbol, tvUrl } from '../lib/exchanges';
 import { fmtPct, fmtPrice, fmtUsd, fmtX } from '../lib/format';
 import type { AlertRule, Ticker } from '../types';
 import { TFS, TF_LABEL } from '../types';
-
-const COLOR_ITEMS: { key: keyof ChartOverlayColors; label: string }[] = [
-  { key: 'bidWall', label: 'Плотности (Bid)' },
-  { key: 'askWall', label: 'Плотности (Ask)' },
-  { key: 'globalTrend', label: 'Глоб. тренд' },
-  { key: 'localTrend', label: 'Лок. тренд' },
-  { key: 'globalLevel', label: 'Глоб. уровни' },
-  { key: 'localLevel', label: 'Лок. уровни' },
-];
 
 interface Props {
   ticker: Ticker;
@@ -45,264 +19,67 @@ interface Props {
   onAddAlert: (kind: 'price' | 'chg24', cond: 'above' | 'below', value: number) => void;
   onSelect: (t: Ticker) => void;
   onClose: () => void;
-  onBackfillHistory?: (t: Ticker, c1m: Candle[]) => void;
 }
-
-const exLabel = (ex: Ticker['ex']) => EX_BY_ID[ex].name;
 
 const pctCls = (v: number | null) => (v == null ? 'text-zinc-600' : v >= 0 ? 'text-emerald-400' : 'text-rose-400');
 
-export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlacklist, onAddAlert, onSelect, onClose, onBackfillHistory }: Props) {
+export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlacklist, onAddAlert, onSelect, onClose }: Props) {
   const [tf, setTf] = useState<ChartTF>('5m');
   const [candles, setCandles] = useState<Candle[]>([]);
   const [source, setSource] = useState('');
   const [fallback, setFallback] = useState(false);
   const [err, setErr] = useState('');
   const [c1m, setC1m] = useState<Candle[]>([]);
-  const [orderBook, setOrderBook] = useState<OrderBook | null>(null);
-  const [bookSource, setBookSource] = useState('');
-  const [bookFallback, setBookFallback] = useState(false);
-  const [bookErr, setBookErr] = useState('');
-  const [overlaysRaw, setOverlays] = useLocalStorage<ChartOverlaySettings>('pulse.chart.overlays.v1', DEFAULT_OVERLAYS);
-  const [colorsOpen, setColorsOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [alertOpen, setAlertOpen] = useState(false);
   const [aCond, setACond] = useState<'above' | 'below'>('above');
   const [aVal, setAVal] = useState('');
-  const [klineWs, setKlineWs] = useState<WsStreamStatus>('unsupported');
-  const [bookWs, setBookWs] = useState<WsStreamStatus>('unsupported');
-  const klineWsRef = useRef<WsStreamStatus>('unsupported');
-  const bookWsRef = useRef<WsStreamStatus>('unsupported');
-  klineWsRef.current = klineWs;
-  bookWsRef.current = bookWs;
-  const [pageHidden, setPageHidden] = useState(() => (typeof document !== 'undefined' ? document.hidden : false));
-  const restBookRef = useRef<OrderBook | null>(null);
   const tRef = useRef(ticker);
   tRef.current = ticker;
-  const backfillRef = useRef(onBackfillHistory);
-  backfillRef.current = onBackfillHistory;
   const id = ticker.id;
 
   useEffect(() => {
-    const onVis = () => setPageHidden(document.hidden);
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, []);
-
-  const overlays = useMemo<ChartOverlaySettings>(
-    () => ({
-      ...DEFAULT_OVERLAYS,
-      ...overlaysRaw,
-      colors: { ...DEFAULT_OVERLAY_COLORS, ...(overlaysRaw?.colors ?? {}) },
-    }),
-    [overlaysRaw],
-  );
-
-  const toggleOverlay = (key: 'showWalls' | 'showGlobalTrend' | 'showLocalTrend' | 'showGlobalLevels' | 'showLocalLevels') => {
-    setOverlays((prev) => ({
-      ...DEFAULT_OVERLAYS,
-      ...prev,
-      colors: { ...DEFAULT_OVERLAY_COLORS, ...(prev?.colors ?? {}) },
-      [key]: !(prev?.[key] ?? DEFAULT_OVERLAYS[key]),
-    }));
-  };
-
-  const setColor = (key: keyof ChartOverlayColors, color: string) => {
-    setOverlays((prev) => ({
-      ...DEFAULT_OVERLAYS,
-      ...prev,
-      colors: { ...DEFAULT_OVERLAY_COLORS, ...(prev?.colors ?? {}), [key]: color },
-    }));
-  };
-
-  const resetColors = () => {
-    setOverlays((prev) => ({
-      ...DEFAULT_OVERLAYS,
-      ...prev,
-      colors: { ...DEFAULT_OVERLAY_COLORS },
-    }));
-  };
-
-  useEffect(() => {
     let dead = false;
-    let activeCtrl: AbortController | null = null;
     setCandles([]);
     setErr('');
-    setKlineWs('unsupported');
     const run = async () => {
-      if (document.hidden) return;
-      activeCtrl?.abort();
-      const ctrl = new AbortController();
-      activeCtrl = ctrl;
       try {
-        const r = await loadCandles(tRef.current, tf, 220, ctrl.signal);
-        if (dead || ctrl.signal.aborted) return;
+        const r = await loadCandles(tRef.current, tf, 220);
+        if (dead) return;
         setCandles(r.candles);
         setSource(r.source);
         setFallback(r.fallback);
         setErr('');
-        if (tf === '1m') backfillRef.current?.(tRef.current, r.candles);
       } catch (e) {
-        if (dead || ctrl.signal.aborted) return;
-        setErr((e as Error).message);
+        if (!dead) setErr((e as Error).message);
       }
     };
     void run();
-
-    const unsubWs = pageHidden
-      ? () => {}
-      : subscribeKlines(
-          tRef.current,
-          tf,
-          (liveCandle) => {
-            if (dead) return;
-            setCandles((prev) => {
-              if (prev.length === 0) return [liveCandle];
-              const last = prev[prev.length - 1];
-              if (liveCandle.t === last.t) {
-                const next = prev.slice();
-                next[next.length - 1] = liveCandle;
-                return next;
-              }
-              if (liveCandle.t > last.t) {
-                const next = [...prev, liveCandle];
-                return next.length > 260 ? next.slice(-260) : next;
-              }
-              return prev;
-            });
-          },
-          (st) => {
-            if (!dead) setKlineWs(st);
-          },
-        );
-
-    // если WS открыт — пропускаем лишние REST-запросы; иначе обычный страховочный опрос
-    const iv = setInterval(() => {
-      if (klineWsRef.current === 'open') return;
-      void run();
-    }, 15_000);
+    const iv = setInterval(run, 15_000);
     return () => {
       dead = true;
-      activeCtrl?.abort();
-      unsubWs();
       clearInterval(iv);
     };
-  }, [id, tf, pageHidden]);
+  }, [id, tf]);
 
-  // если открыт график 1м — переиспользуем его свечи вместо дублирующего REST-запроса
   useEffect(() => {
-    if (tf === '1m') {
-      setC1m([]);
-      return;
-    }
     let dead = false;
-    let activeCtrl: AbortController | null = null;
     setC1m([]);
     const run = async () => {
-      if (document.hidden) return;
-      activeCtrl?.abort();
-      const ctrl = new AbortController();
-      activeCtrl = ctrl;
       try {
-        const r = await loadCandles(tRef.current, '1m', 300, ctrl.signal);
-        if (dead || ctrl.signal.aborted) return;
-        setC1m(r.candles);
-        backfillRef.current?.(tRef.current, r.candles);
+        const r = await loadCandles(tRef.current, '1m', 300);
+        if (!dead) setC1m(r.candles);
       } catch {
         /* нет метрик по свечам */
       }
     };
     void run();
-    const iv = setInterval(() => void run(), 30_000);
+    const iv = setInterval(run, 30_000);
     return () => {
       dead = true;
-      activeCtrl?.abort();
       clearInterval(iv);
     };
-  }, [id, tf, pageHidden]);
-
-  useEffect(() => {
-    if (!overlays.showWalls) {
-      setOrderBook(null);
-      restBookRef.current = null;
-      setBookSource('');
-      setBookErr('');
-      setBookWs('unsupported');
-      return;
-    }
-    let dead = false;
-    let activeCtrl: AbortController | null = null;
-    setOrderBook(null);
-    restBookRef.current = null;
-    setBookSource('');
-    setBookErr('');
-    setBookWs('unsupported');
-
-    const run = async () => {
-      if (document.hidden) return;
-      activeCtrl?.abort();
-      const ctrl = new AbortController();
-      activeCtrl = ctrl;
-      try {
-        const r = await loadOrderBook(tRef.current, ctrl.signal);
-        if (dead || ctrl.signal.aborted) return;
-        restBookRef.current = r.book;
-        setOrderBook(r.book);
-        setBookSource(r.source);
-        setBookFallback(r.fallback);
-        setBookErr('');
-      } catch (e) {
-        if (dead || ctrl.signal.aborted) return;
-        setBookErr((e as Error).message);
-      }
-    };
-    void run();
-
-    const unsubWs = pageHidden
-      ? () => {}
-      : subscribeOrderBook(
-          tRef.current,
-          (liveBook, partialTopOnly) => {
-            if (dead) return;
-            setOrderBook(partialTopOnly ? mergeTopLevels(restBookRef.current, liveBook) : liveBook);
-          },
-          (st) => {
-            if (!dead) setBookWs(st);
-          },
-        );
-
-    // если WS открыт и стакан полный (Bybit/OKX/Hyperliquid), REST-опрос пропускаем;
-    // для Binance (@depth20) периодически обновляем глубокий 500-уровневый REST-снимок
-    const iv = setInterval(() => {
-      const wsOpen = bookWsRef.current === 'open';
-      if (wsOpen && tRef.current.ex !== 'binance') return;
-      void run();
-    }, 15_000);
-    return () => {
-      dead = true;
-      activeCtrl?.abort();
-      unsubWs();
-      clearInterval(iv);
-    };
-  }, [id, overlays.showWalls, pageHidden]);
-
-  const effective1m = tf === '1m' ? candles : c1m;
-  const refPrice = candles.length > 0 ? candles[candles.length - 1].c : ticker.price;
-  const walls = useMemo(
-    () => (overlays.showWalls ? detectOrderBookWalls(orderBook, refPrice) : []),
-    [overlays.showWalls, orderBook, refPrice],
-  );
-  const trends = useMemo(() => computeTrends(candles), [candles]);
-  const levels = useMemo(() => computeLevels(candles, refPrice), [candles, refPrice]);
-
-  const displayCandleSource =
-    klineWs === 'open' && !fallback && source.includes('REST') ? source.replace('REST', 'WS') : source;
-  const displayBookSource =
-    bookWs === 'open' && !bookFallback && bookSource
-      ? bookSource.replace('REST', 'WS')
-      : bookWs === 'open' && !bookSource
-        ? `${exLabel(ticker.ex)} · WS`
-        : bookSource;
+  }, [id]);
 
   useEffect(() => {
     setAlertOpen(false);
@@ -311,13 +88,13 @@ export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlac
   }, [id]);
 
   const rows = useMemo(() => {
-    if (effective1m.length > 0) return metricsFromCandles(ticker, effective1m);
+    if (c1m.length > 0) return metricsFromCandles(ticker, c1m);
     // запасной вариант — накопленная история
     return TFS.map((t) => {
       const m = t === '24h' ? { chg: ticker.chg24, vol: ticker.vol24, surge: null } : (ticker.tfm?.[t] ?? { chg: null, vol: null, surge: null });
       return { tf: t, chg: m.chg, vol: m.vol, surge: m.surge, range: null as number | null };
     });
-  }, [effective1m, ticker]);
+  }, [c1m, ticker]);
 
   const myAlerts = alerts.filter((a) => a.tickerId === id && !a.triggeredAt);
   const tv = tvSymbol(ticker);
@@ -446,129 +223,14 @@ export function DetailPanel({ ticker, others, isFav, alerts, onToggleFav, onBlac
       </div>
       <div className="mt-2 px-5">
         {candles.length > 0 ? (
-          <CandleChart
-            candles={candles}
-            height={300}
-            walls={walls}
-            trends={trends}
-            levels={levels}
-            overlays={overlays}
-            resetKey={`${id}:${tf}`}
-          />
+          <CandleChart candles={candles} height={300} />
         ) : (
           <div className="flex h-[300px] items-center justify-center rounded-lg border border-[#1d1d28] bg-[#0a0a10] text-[13px] text-zinc-500">
             {err ? err : 'Загрузка свечей…'}
           </div>
         )}
-
-        {/* Переключатели слоёв и быстрый выбор цветов */}
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              { key: 'showWalls', label: 'Плотности', dots: ['bidWall', 'askWall'] },
-              { key: 'showGlobalTrend', label: 'Глоб. тренд', dots: ['globalTrend'] },
-              { key: 'showLocalTrend', label: 'Лок. тренд', dots: ['localTrend'] },
-              { key: 'showGlobalLevels', label: 'Глоб. уровни', dots: ['globalLevel'] },
-              { key: 'showLocalLevels', label: 'Лок. уровни', dots: ['localLevel'] },
-            ] as const
-          ).map((item) => {
-            const on = overlays[item.key];
-            return (
-              <div
-                key={item.key}
-                className={cn(
-                  'flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] transition-colors',
-                  on
-                    ? 'border-[#2c2c40] bg-[#13131d] text-zinc-200'
-                    : 'border-[#1a1a24] bg-[#0d0d14] text-zinc-500 hover:text-zinc-300',
-                )}
-              >
-                <span className="flex items-center gap-0.5">
-                  {item.dots.map((ck) => (
-                    <label
-                      key={ck}
-                      className="relative flex h-2.5 w-2.5 cursor-pointer items-center justify-center rounded-full"
-                      style={{ background: overlays.colors[ck], opacity: on ? 1 : 0.35 }}
-                      title={`Цвет: ${COLOR_ITEMS.find((x) => x.key === ck)?.label ?? ck}`}
-                    >
-                      <input
-                        type="color"
-                        value={overlays.colors[ck]}
-                        onChange={(e) => setColor(ck, e.target.value)}
-                        className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
-                        aria-label={`Цвет: ${COLOR_ITEMS.find((x) => x.key === ck)?.label ?? ck}`}
-                      />
-                    </label>
-                  ))}
-                </span>
-                <button type="button" onClick={() => toggleOverlay(item.key)} className="whitespace-nowrap">
-                  {item.label}
-                </button>
-              </div>
-            );
-          })}
-          <button
-            type="button"
-            onClick={() => setColorsOpen((v) => !v)}
-            className={cn(
-              'ml-auto flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] transition-colors',
-              colorsOpen
-                ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-200'
-                : 'border-[#1f1f2c] bg-[#0e0e16] text-zinc-400 hover:border-[#34344a] hover:text-zinc-200',
-            )}
-            title="Настройка цветов графика"
-          >
-            <Palette size={11} />
-            <span>Цвета</span>
-          </button>
-        </div>
-
-        {colorsOpen && (
-          <div className="fade-in mt-2 rounded-lg border border-[#23233a] bg-[#0f0f18] p-2.5">
-            <div className="grid grid-cols-2 gap-x-3 gap-y-2">
-              {COLOR_ITEMS.map((ci) => (
-                <label key={ci.key} className="flex cursor-pointer items-center justify-between gap-2 text-[11px] text-zinc-300">
-                  <span className="truncate">{ci.label}</span>
-                  <span className="flex shrink-0 items-center gap-1.5">
-                    <span className="mono text-[10px] uppercase text-zinc-500">{overlays.colors[ci.key]}</span>
-                    <input
-                      type="color"
-                      value={overlays.colors[ci.key]}
-                      onChange={(e) => setColor(ci.key, e.target.value)}
-                      className="h-5 w-6 cursor-pointer rounded border border-[#2a2a3c] bg-transparent p-0"
-                    />
-                  </span>
-                </label>
-              ))}
-            </div>
-            <div className="mt-2 flex items-center justify-between border-t border-[#1d1d2d] pt-2">
-              <span className="text-[10.5px] text-zinc-500">Колесо / сдвиг — масштаб, ось цены — вертикаль</span>
-              <button
-                type="button"
-                onClick={resetColors}
-                className="flex items-center gap-1 text-[10.5px] text-zinc-400 hover:text-white"
-              >
-                <RotateCcw size={10} /> Сброс цветов
-              </button>
-            </div>
-          </div>
-        )}
-
-        {(displayCandleSource || (overlays.showWalls && (displayBookSource || bookErr))) && (
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <span className={fallback ? 'text-amber-500/80' : 'text-zinc-600'}>
-              {displayCandleSource ? `Свечи: ${displayCandleSource}` : ''}
-            </span>
-            {overlays.showWalls && (
-              <span className={bookErr ? 'text-zinc-600' : bookFallback ? 'text-amber-500/80' : 'text-zinc-600'}>
-                {displayBookSource
-                  ? `Стакан: ${displayBookSource} · ${walls.length} плотн.`
-                  : bookErr
-                    ? `Стакан: ${bookErr}`
-                    : 'Стакан: загрузка…'}
-              </span>
-            )}
-          </div>
+        {source && (
+          <div className={cn('mt-2 text-[11px]', fallback ? 'text-amber-500/80' : 'text-zinc-600')}>Свечи: {source}</div>
         )}
       </div>
 

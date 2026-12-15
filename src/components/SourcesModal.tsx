@@ -13,7 +13,6 @@ interface Props {
   onReconnect: () => void;
   onClose: () => void;
   onlineEx: number;
-  proxyOnline?: boolean;
 }
 
 const MODES: { id: DataMode; label: string }[] = [
@@ -22,10 +21,9 @@ const MODES: { id: DataMode; label: string }[] = [
   { id: 'demo', label: 'Демо' },
 ];
 
-export function SourcesModal({ sources, mode, setMode, onReconnect, onClose, onlineEx, proxyOnline }: Props) {
+export function SourcesModal({ sources, mode, setMode, onReconnect, onClose, onlineEx }: Props) {
   const [now, setNow] = useState(Date.now());
-  // показываем недоступные/устаревшие источники по умолчанию, чтобы сразу видеть причину сбоя
-  const [showErr, setShowErr] = useState(true);
+  const [showErr, setShowErr] = useState(false);
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 1000);
     const esc = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
@@ -36,6 +34,7 @@ export function SourcesModal({ sources, mode, setMode, onReconnect, onClose, onl
     };
   }, [onClose]);
 
+  // в списке только источники, к которым удаётся подключиться (недоступные скрыты, их можно показать вручную)
   const order = (s: SourceStatus) => EXCHANGES.findIndex((e) => e.id === s.ex) * 2 + (s.market === 'SPOT' ? 0 : 1);
   const errCount = sources.filter((s) => s.state === 'error').length;
   const rows = [...sources].filter((s) => showErr || s.state !== 'error').sort((a, b) => order(a) - order(b));
@@ -51,7 +50,7 @@ export function SourcesModal({ sources, mode, setMode, onReconnect, onClose, onl
           <div>
             <h2 className="text-[17px] font-semibold">Источники данных</h2>
             <p className="mt-1 text-[12.5px] text-zinc-500">
-              {onlineEx} из {totalEx} бирж онлайн · транспорт: {proxyOnline ? 'прокси + WS' : 'прямой из браузера'}
+              {onlineEx} из {totalEx} бирж онлайн · в списке только биржи, к которым удаётся подключиться
             </p>
           </div>
           <button onClick={onClose} className="rounded-lg p-1.5 text-zinc-400 hover:bg-white/5 hover:text-white">
@@ -108,36 +107,19 @@ export function SourcesModal({ sources, mode, setMode, onReconnect, onClose, onl
                       className={cn(
                         'rounded px-2 py-0.5 text-[11px] font-semibold',
                         s.state === 'online' && 'bg-emerald-500/15 text-emerald-400',
-                        s.state === 'error' && s.stale && 'bg-amber-500/15 text-amber-300',
-                        s.state === 'error' && !s.stale && 'bg-rose-500/15 text-rose-400',
+                        s.state === 'error' && 'bg-rose-500/15 text-rose-400',
                         (s.state === 'loading' || s.state === 'idle') && 'bg-zinc-500/15 text-zinc-400',
                       )}
                     >
-                      {s.state === 'online'
-                        ? s.via === 'ws'
-                          ? 'Онлайн · WS'
-                          : s.via === 'proxy'
-                            ? 'Онлайн · Прокси'
-                            : 'Онлайн'
-                        : s.state === 'error'
-                          ? s.stale
-                            ? 'Устарело'
-                            : 'Ошибка'
-                          : 'Загрузка…'}
+                      {s.state === 'online' ? 'Онлайн' : s.state === 'error' ? 'Ошибка' : 'Загрузка…'}
                     </span>
                   </td>
-                  <td className="mono py-2.5 pr-3 text-right">{s.state === 'online' || s.stale ? s.pairs : '—'}</td>
+                  <td className="mono py-2.5 pr-3 text-right">{s.state === 'online' ? s.pairs : '—'}</td>
                   <td className="mono py-2.5 pr-3 text-right text-zinc-400">
                     {s.latency != null ? `${s.latency.toFixed(1)} с` : '—'}
                   </td>
                   <td className="py-2.5 pl-4 text-zinc-400">
-                    {s.state === 'error'
-                      ? s.stale && s.lastSuccessAt
-                        ? `${s.error} (данные ${timeAgo(s.lastSuccessAt, now)})`
-                        : s.error
-                      : s.state === 'online'
-                        ? timeAgo(s.updatedAt, now)
-                        : ''}
+                    {s.state === 'error' ? s.error : s.state === 'online' ? timeAgo(s.updatedAt, now) : ''}
                   </td>
                 </tr>
               ))}

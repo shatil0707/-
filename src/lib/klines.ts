@@ -1,6 +1,5 @@
 import type { ExId, Market, TF, Ticker } from '../types';
 import { EX_BY_ID } from './exchanges';
-import { proxyFetchJson } from './proxyClient';
 
 export interface Candle {
   t: number;
@@ -22,39 +21,35 @@ export const CHART_TFS: { id: ChartTF; label: string }[] = [
 
 const num = (v: unknown) => (typeof v === 'number' ? v : parseFloat(String(v)));
 
-async function getJson(url: string, init?: RequestInit, signal?: AbortSignal): Promise<any> {
+async function getJson(url: string, init?: RequestInit): Promise<any> {
   const ctrl = new AbortController();
-  const onAbort = () => ctrl.abort();
-  if (signal) {
-    if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
-    signal.addEventListener('abort', onAbort, { once: true });
-  }
   const to = setTimeout(() => ctrl.abort(), 9000);
   try {
-    return await proxyFetchJson(url, ctrl.signal, init);
+    const r = await fetch(url, { ...init, signal: ctrl.signal });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return await r.json();
   } finally {
     clearTimeout(to);
-    if (signal) signal.removeEventListener('abort', onAbort);
   }
 }
 
 const MIN: Record<ChartTF, number> = { '1m': 1, '5m': 5, '15m': 15, '1h': 60 };
 
-type KFn = (market: Market, symbol: string, tf: ChartTF, limit: number, base: string, signal?: AbortSignal) => Promise<Candle[]>;
+type KFn = (market: Market, symbol: string, tf: ChartTF, limit: number, base: string) => Promise<Candle[]>;
 
 const binanceK =
   (spot: string, perp: string): KFn =>
-  async (market, symbol, tf, limit, _b, signal) => {
+  async (market, symbol, tf, limit) => {
     const root = market === 'PERP' ? perp : spot;
-    const j = await getJson(`${root}/klines?symbol=${symbol}&interval=${tf}&limit=${limit}`, undefined, signal);
+    const j = await getJson(`${root}/klines?symbol=${symbol}&interval=${tf}&limit=${limit}`);
     return (j as any[][]).map((r) => ({ t: +r[0], o: num(r[1]), h: num(r[2]), l: num(r[3]), c: num(r[4]), q: num(r[7]) }));
   };
 
 const okxLike =
   (root: string): KFn =>
-  async (_m, symbol, tf, limit, _b, signal) => {
+  async (_m, symbol, tf, limit) => {
     const bar = tf === '1h' ? '1H' : tf;
-    const j = await getJson(`${root}?instId=${symbol}&bar=${bar}&limit=${Math.min(limit, 300)}`, undefined, signal);
+    const j = await getJson(`${root}?instId=${symbol}&bar=${bar}&limit=${Math.min(limit, 300)}`);
     return (j.data as any[][])
       .map((r) => ({ t: +r[0], o: num(r[1]), h: num(r[2]), l: num(r[3]), c: num(r[4]), q: num(r[7] ?? num(r[5]) * num(r[4])) }))
       .reverse();
@@ -63,69 +58,39 @@ const okxLike =
 const KFNS: Partial<Record<ExId, KFn>> = {
   binance: binanceK('https://api.binance.com/api/v3', 'https://fapi.binance.com/fapi/v1'),
   aster: binanceK('https://api.binance.com/api/v3', 'https://fapi.asterdex.com/fapi/v1'),
-  bitrue: binanceK('https://openapi.bitrue.com/api/v1', 'https://openapi.bitrue.com/api/v1'),
   okx: okxLike('https://www.okx.com/api/v5/market/candles'),
   blofin: okxLike('https://openapi.blofin.com/api/v1/market/candles'),
-  bingx: async (market, symbol, tf, limit, _b, signal) => {
-    if (market === 'PERP') {
-      const j = await getJson(
-        `https://open-api.bingx.com/openApi/swap/v3/quote/klines?symbol=${encodeURIComponent(symbol)}&interval=${tf}&limit=${Math.min(limit, 500)}`,
-        undefined,
-        signal,
-      );
-      return ((j.data ?? []) as any[])
-        .map((r) => ({ t: +r.time, o: num(r.open), h: num(r.high), l: num(r.low), c: num(r.close), q: num(r.volume) * num(r.close) }))
-        .sort((a, b) => a.t - b.t);
-    }
-    const j = await getJson(
-      `https://open-api.bingx.com/openApi/spot/v1/market/kline?symbol=${encodeURIComponent(symbol)}&interval=${tf}&limit=${Math.min(limit, 500)}`,
-      undefined,
-      signal,
-    );
-    return ((j.data ?? []) as any[][]).map((r) => ({
-      t: +r[0],
-      o: num(r[1]),
-      h: num(r[2]),
-      l: num(r[3]),
-      c: num(r[4]),
-      q: num(r[7] ?? num(r[5]) * num(r[4])),
-    }));
-  },
-  bybit: async (market, symbol, tf, limit, _b, signal) => {
+  bybit: async (market, symbol, tf, limit) => {
     const iv = tf === '1h' ? '60' : String(MIN[tf]);
     const j = await getJson(
       `https://api.bybit.com/v5/market/kline?category=${market === 'PERP' ? 'linear' : 'spot'}&symbol=${symbol}&interval=${iv}&limit=${limit}`,
-      undefined,
-      signal,
     );
     return (j.result.list as any[][])
       .map((r) => ({ t: +r[0], o: num(r[1]), h: num(r[2]), l: num(r[3]), c: num(r[4]), q: num(r[6]) }))
       .reverse();
   },
-  gate: async (market, symbol, tf, limit, _b, signal) => {
+  gate: async (market, symbol, tf, limit) => {
     if (market === 'PERP') {
-      const j = await getJson(`https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=${symbol}&interval=${tf}&limit=${limit}`, undefined, signal);
+      const j = await getJson(`https://api.gateio.ws/api/v4/futures/usdt/candlesticks?contract=${symbol}&interval=${tf}&limit=${limit}`);
       return (j as any[]).map((r) => ({ t: r.t * 1000, o: num(r.o), h: num(r.h), l: num(r.l), c: num(r.c), q: num(r.sum) }));
     }
-    const j = await getJson(`https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=${symbol}&interval=${tf}&limit=${limit}`, undefined, signal);
+    const j = await getJson(`https://api.gateio.ws/api/v4/spot/candlesticks?currency_pair=${symbol}&interval=${tf}&limit=${limit}`);
     return (j as any[][]).map((r) => ({ t: +r[0] * 1000, q: num(r[1]), c: num(r[2]), h: num(r[3]), l: num(r[4]), o: num(r[5]) }));
   },
-  bitget: async (market, symbol, tf, limit, _b, signal) => {
+  bitget: async (market, symbol, tf, limit) => {
     if (market === 'PERP') {
       const g = tf === '1h' ? '1H' : tf;
       const j = await getJson(
         `https://api.bitget.com/api/v2/mix/market/candles?symbol=${symbol}&productType=USDT-FUTURES&granularity=${g}&limit=${limit}`,
-        undefined,
-        signal,
       );
       return (j.data as any[][]).map((r) => ({ t: +r[0], o: num(r[1]), h: num(r[2]), l: num(r[3]), c: num(r[4]), q: num(r[6]) }));
     }
     const g = tf === '1h' ? '1h' : tf.replace('m', 'min');
-    const j = await getJson(`https://api.bitget.com/api/v2/spot/market/candles?symbol=${symbol}&granularity=${g}&limit=${limit}`, undefined, signal);
+    const j = await getJson(`https://api.bitget.com/api/v2/spot/market/candles?symbol=${symbol}&granularity=${g}&limit=${limit}`);
     return (j.data as any[][]).map((r) => ({ t: +r[0], o: num(r[1]), h: num(r[2]), l: num(r[3]), c: num(r[4]), q: num(r[6]) }));
   },
-  kraken: async (_m, symbol, tf, _limit, _b, signal) => {
-    const j = await getJson(`https://api.kraken.com/0/public/OHLC?pair=${symbol}&interval=${MIN[tf]}`, undefined, signal);
+  kraken: async (_m, symbol, tf, _limit) => {
+    const j = await getJson(`https://api.kraken.com/0/public/OHLC?pair=${symbol}&interval=${MIN[tf]}`);
     const key = Object.keys(j.result).find((k) => k !== 'last')!;
     return (j.result[key] as any[][]).map((r) => ({
       t: +r[0] * 1000,
@@ -136,27 +101,23 @@ const KFNS: Partial<Record<ExId, KFn>> = {
       q: num(r[6]) * num(r[5]),
     }));
   },
-  cryptocom: async (_m, symbol, tf, limit, _b, signal) => {
-    const j = await getJson(`https://api.crypto.com/exchange/v1/public/get-candlestick?instrument_name=${symbol}&timeframe=${tf}&count=${limit}`, undefined, signal);
+  cryptocom: async (_m, symbol, tf, limit) => {
+    const j = await getJson(`https://api.crypto.com/exchange/v1/public/get-candlestick?instrument_name=${symbol}&timeframe=${tf}&count=${limit}`);
     return (j.result.data as any[]).map((r) => ({ t: +r.t, o: num(r.o), h: num(r.h), l: num(r.l), c: num(r.c), q: num(r.v) * num(r.c) }));
   },
-  hyperliquid: async (_m, symbol, tf, limit, _b, signal) => {
+  hyperliquid: async (_m, symbol, tf, limit) => {
     const end = Date.now();
     const start = end - limit * MIN[tf] * 60_000;
-    const j = await getJson(
-      'https://api.hyperliquid.xyz/info',
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'candleSnapshot', req: { coin: symbol, interval: tf, startTime: start, endTime: end } }),
-      },
-      signal,
-    );
+    const j = await getJson('https://api.hyperliquid.xyz/info', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'candleSnapshot', req: { coin: symbol, interval: tf, startTime: start, endTime: end } }),
+    });
     return (j as any[]).map((r) => ({ t: r.t, o: num(r.o), h: num(r.h), l: num(r.l), c: num(r.c), q: num(r.v) * num(r.c) }));
   },
-  dydx: async (_m, symbol, tf, limit, _b, signal) => {
+  dydx: async (_m, symbol, tf, limit) => {
     const res = { '1m': '1MIN', '5m': '5MINS', '15m': '15MINS', '1h': '1HOUR' }[tf];
-    const j = await getJson(`https://indexer.dydx.trade/v4/candles/perpetualMarkets/${symbol}?resolution=${res}&limit=${Math.min(limit, 1000)}`, undefined, signal);
+    const j = await getJson(`https://indexer.dydx.trade/v4/candles/perpetualMarkets/${symbol}?resolution=${res}&limit=${Math.min(limit, 1000)}`);
     return (j.candles as any[])
       .map((r) => ({ t: Date.parse(r.startedAt), o: num(r.open), h: num(r.high), l: num(r.low), c: num(r.close), q: num(r.usdVolume) }))
       .reverse();
@@ -185,7 +146,7 @@ export interface CandleResult {
   fallback: boolean;
 }
 
-export async function loadCandles(t: Ticker, tf: ChartTF, limit: number, signal?: AbortSignal): Promise<CandleResult> {
+export async function loadCandles(t: Ticker, tf: ChartTF, limit: number): Promise<CandleResult> {
   if (t.demo) return { candles: demoCandles(t, tf, limit), source: 'Демо-данные', fallback: false };
 
   const sanity = (c: Candle[]) => {
@@ -197,22 +158,21 @@ export async function loadCandles(t: Ticker, tf: ChartTF, limit: number, signal?
   const own = KFNS[t.ex];
   if (own) {
     try {
-      const c = clean(await own(t.market, t.symbol, tf, limit, t.base, signal));
+      const c = clean(await own(t.market, t.symbol, tf, limit, t.base));
       if (sanity(c)) return { candles: c, source: `${EX_BY_ID[t.ex].name} · REST`, fallback: false };
-    } catch (e) {
-      if (signal?.aborted) throw e;
+    } catch {
+      /* fallthrough */
     }
   }
   for (const fb of FALLBACKS) {
     if (fb.ex === t.ex) continue;
-    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     const fn = KFNS[fb.ex];
     if (!fn) continue;
     try {
-      const c = clean(await fn(t.market, fb.sym(t.base, t.market), tf, limit, t.base, signal));
+      const c = clean(await fn(t.market, fb.sym(t.base, t.market), tf, limit, t.base));
       if (sanity(c)) return { candles: c, source: `${EX_BY_ID[fb.ex].name} · REST (${EX_BY_ID[t.ex].name} закрыт по CORS)`, fallback: true };
-    } catch (e) {
-      if (signal?.aborted) throw e;
+    } catch {
+      /* next */
     }
   }
   throw new Error('Свечи недоступны');

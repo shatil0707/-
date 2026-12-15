@@ -55,12 +55,8 @@ export interface Ticker {
   high?: number;
   low?: number;
   vol24: number;
-  /** фандинг, % (нормализованный к 8ч, если известен интервал) */
+  /** фандинг, % */
   funding?: number;
-  /** исходный интервал фандинга биржи, ч */
-  fundingIntervalH?: number;
-  /** время последнего получения котировки, мс */
-  updatedAt?: number;
   tfm?: Partial<Record<TF, TfMetric>>;
   demo?: boolean;
 }
@@ -75,10 +71,6 @@ export interface SourceStatus {
   pairs: number;
   latency: number | null;
   updatedAt: number | null;
-  lastSuccessAt?: number | null;
-  stale?: boolean;
-  fails?: number;
-  via?: 'rest' | 'ws' | 'proxy';
   error?: string;
 }
 

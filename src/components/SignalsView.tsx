@@ -25,47 +25,8 @@ const KINDS: Record<Kind, { label: string; cls: string }> = {
   spread: { label: 'Расхождение цен', cls: 'bg-indigo-500/15 text-indigo-300' },
 };
 
-function median(nums: number[]): number {
-  if (nums.length === 0) return 1;
-  const s = [...nums].sort((a, b) => a - b);
-  const m = s.length >> 1;
-  return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
-}
-
-/** Оценка курсов USDC/USDT и USD/USDT по ликвидным мажорам из текущего снимка */
-function estimateQuoteFx(tickers: Ticker[]): Record<string, number> {
-  const majors = new Set(['BTC', 'ETH', 'SOL', 'XRP', 'DOGE']);
-  const usdtByBase = new Map<string, number[]>();
-  for (const t of tickers) {
-    if (t.quote === 'USDT' && majors.has(t.base) && t.vol24 >= 5e6 && t.price > 0) {
-      const arr = usdtByBase.get(t.base);
-      if (arr) arr.push(t.price);
-      else usdtByBase.set(t.base, [t.price]);
-    }
-  }
-  const usdtRef = new Map<string, number>();
-  for (const [b, arr] of usdtByBase) usdtRef.set(b, median(arr));
-
-  const ratios: Record<string, number[]> = { USDC: [], USD: [] };
-  for (const t of tickers) {
-    if ((t.quote === 'USDC' || t.quote === 'USD') && majors.has(t.base) && t.price > 0) {
-      const ref = usdtRef.get(t.base);
-      if (ref && ref > 0) {
-        const r = ref / t.price;
-        if (r > 0.95 && r < 1.05) ratios[t.quote].push(r);
-      }
-    }
-  }
-  return {
-    USDT: 1,
-    USDC: ratios.USDC.length >= 2 ? median(ratios.USDC) : 1,
-    USD: ratios.USD.length >= 2 ? median(ratios.USD) : 1,
-  };
-}
-
 export function buildSignals(tickers: Ticker[]): Signal[] {
   const out: Signal[] = [];
-  const now = Date.now();
   const liquid = tickers.filter((t) => t.vol24 >= 1e6);
   for (const t of liquid) {
     // быстрые ТФ, если накопилась история, иначе 24ч
@@ -96,13 +57,12 @@ export function buildSignals(tickers: Ticker[]): Signal[] {
       out.push({ id: `s:${t.id}`, kind: 'surge', t, score: s5 * 2, text: `Объём за 5м в ${s5.toFixed(1)}× выше обычного`, value: fmtX(s5) });
     }
     if (t.funding != null && Math.abs(t.funding) >= 0.05) {
-      const ivNote = t.fundingIntervalH && t.fundingIntervalH !== 8 ? ` (норм. к 8ч из ${t.fundingIntervalH}ч)` : '';
       out.push({
         id: `f:${t.id}`,
         kind: 'funding',
         t,
         score: Math.abs(t.funding) * 80,
-        text: `Фандинг ${fmtPct(t.funding, 4)}${ivNote} — ${t.funding < 0 ? 'шорты платят лонгам' : 'лонги платят шортам'}`,
+        text: `Фандинг ${fmtPct(t.funding, 4)} — ${t.funding < 0 ? 'шорты платят лонгам' : 'лонги платят шортам'}`,
         value: fmtPct(t.funding, 3),
       });
     }
@@ -111,51 +71,29 @@ export function buildSignals(tickers: Ticker[]): Signal[] {
       if (r >= 20) out.push({ id: `r:${t.id}`, kind: 'range', t, score: r * 0.5, text: `Диапазон 24ч ${r.toFixed(1)}%`, value: `${r.toFixed(1)}%` });
     }
   }
-  // расхождение цен одной монеты на разных биржах (один рынок, нормализация котировок, защита от stale и коллизий)
-  const fx = estimateQuoteFx(tickers);
-  const groups = new Map<string, { t: Ticker; normPrice: number; ts: number }[]>();
+  // расхождение цен одной монеты на разных биржах (один рынок)
+  const groups = new Map<string, Ticker[]>();
   for (const t of tickers) {
-    if (t.vol24 < 1e6 || !(t.price > 0)) continue;
-    const ts = t.updatedAt ?? now;
-    if (!t.demo && now - ts > 30_000) continue; // пропускаем устаревшие котировки
-    const normPrice = t.price * (fx[t.quote] ?? 1);
+    if (t.vol24 < 1e6) continue;
     const k = `${t.base}:${t.market}`;
     const g = groups.get(k);
-    if (g) g.push({ t, normPrice, ts });
-    else groups.set(k, [{ t, normPrice, ts }]);
+    if (g) g.push(t);
+    else groups.set(k, [t]);
   }
-  for (const [k, rawGroup] of groups) {
-    if (rawGroup.length < 2) continue;
-    // защита от коллизии тикеров: при >=3 биржах отбрасываем одиночные выбросы >8% от медианы
-    let g = rawGroup;
-    if (rawGroup.length >= 3) {
-      const med = median(rawGroup.map((x) => x.normPrice));
-      const clean = rawGroup.filter((x) => Math.abs(x.normPrice / med - 1) <= 0.08);
-      if (clean.length >= 2) g = clean;
-    }
-    // ищем максимальное расхождение среди пар с близкими метками времени (<= 15 с)
-    let best: { lo: (typeof g)[number]; hi: (typeof g)[number]; sp: number } | null = null;
-    for (let i = 0; i < g.length; i++) {
-      for (let j = i + 1; j < g.length; j++) {
-        const a = g[i];
-        const b = g[j];
-        if (!a.t.demo && !b.t.demo && Math.abs(a.ts - b.ts) > 15_000) continue;
-        const lo = a.normPrice <= b.normPrice ? a : b;
-        const hi = a.normPrice <= b.normPrice ? b : a;
-        const sp = (hi.normPrice / lo.normPrice - 1) * 100;
-        if (sp >= 0.7 && sp <= 15 && (!best || sp > best.sp)) {
-          best = { lo, hi, sp };
-        }
-      }
-    }
-    if (best) {
+  for (const [k, g] of groups) {
+    if (g.length < 2) continue;
+    g.sort((a, b) => a.price - b.price);
+    const lo = g[0];
+    const hi = g[g.length - 1];
+    const sp = (hi.price / lo.price - 1) * 100;
+    if (sp >= 0.7 && sp <= 15) {
       out.push({
         id: `x:${k}`,
         kind: 'spread',
-        t: best.hi.t,
-        score: best.sp * 6,
-        text: `${EX_BY_ID[best.lo.t.ex].name} ${fmtPrice(best.lo.t.price)} → ${EX_BY_ID[best.hi.t.ex].name} ${fmtPrice(best.hi.t.price)}`,
-        value: fmtPct(best.sp, 2, false),
+        t: hi,
+        score: sp * 6,
+        text: `${EX_BY_ID[lo.ex].name} ${fmtPrice(lo.price)} → ${EX_BY_ID[hi.ex].name} ${fmtPrice(hi.price)}`,
+        value: fmtPct(sp, 2, false),
       });
     }
   }
